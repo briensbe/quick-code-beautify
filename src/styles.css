@@ -1,1 +1,50 @@
 /* You can add global styles to this file, and also import other style files */
+@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap');
+
+/* Syntax Highlighting Colors for dynamic innerHTML rendering */
+.code-output {
+  color: #cbd5e1;
+}
+
+/* JSON classes */
+.json-key {
+  color: #f472b6 !important;
+  font-weight: 500;
+}
+.json-string {
+  color: #34d399 !important;
+}
+.json-number {
+  color: #fb923c !important;
+}
+.json-boolean {
+  color: #818cf8 !important;
+  font-weight: 500;
+}
+.json-null {
+  color: #94a3b8 !important;
+  font-style: italic;
+}
+
+/* HTML/XML classes */
+.tag-name {
+  color: #38bdf8 !important;
+  font-weight: 500;
+}
+.tag-bracket {
+  color: #64748b !important;
+}
+.attr-name {
+  color: #fbbf24 !important;
+}
+.attr-value {
+  color: #34d399 !important;
+}
+.code-comment {
+  color: #64748b !important;
+  font-style: italic;
+}
+
+.node-text {
+  color: #f8fafc !important;
+}
