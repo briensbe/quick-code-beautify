@@ -6,7 +6,9 @@
     "start": "ng serve",
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
-    "test": "ng test"
+    "test": "ng test",
+    "predeploy": "ng build --configuration production --base-href /quick-code-beautify/",
+    "deploy": "angular-cli-ghpages --dir=dist/my-multi-code-beautify/browser"
   },
   "private": true,
   "packageManager": "pnpm@10.19.0",
@@ -24,6 +26,7 @@
     "@angular/build": "^22.0.6",
     "@angular/cli": "^22.0.6",
     "@angular/compiler-cli": "^22.0.0",
+    "angular-cli-ghpages": "^3.1.0",
     "prettier": "^3.8.1",
     "typescript": "~6.0.2"
   }
