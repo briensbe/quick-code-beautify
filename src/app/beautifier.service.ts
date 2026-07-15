@@ -35,11 +35,23 @@ export class BeautifierService {
           error: null,
         };
       } catch (e: any) {
-        return {
-          formatted: trimmed,
-          type: 'json',
-          error: `Invalid JSON: ${e.message}`,
-        };
+        // Fallback to approximate/relaxed JSON parsing
+        try {
+          const extracted = this.extractPossibleJson(trimmed);
+          const repaired = this.repairJson(extracted);
+          const parsed = JSON.parse(repaired);
+          return {
+            formatted: JSON.stringify(parsed, null, 2),
+            type: 'json',
+            error: null,
+          };
+        } catch (repairError: any) {
+          return {
+            formatted: trimmed,
+            type: 'json',
+            error: `Invalid JSON: ${e.message}`,
+          };
+        }
       }
     }
 
@@ -158,10 +170,6 @@ export class BeautifierService {
    * Detects whether the input is JSON, XML, or HTML.
    */
   private detectType(input: string): 'json' | 'xml' | 'html' | 'unknown' {
-    if (input.startsWith('{') || input.startsWith('[')) {
-      return 'json';
-    }
-
     if (input.startsWith('<')) {
       if (input.toLowerCase().startsWith('<?xml') || /<\?xml/i.test(input)) {
         return 'xml';
@@ -181,6 +189,11 @@ export class BeautifierService {
 
       // If it has tags, fallback to html (HTML parser is more permissive)
       return 'html';
+    }
+
+    const extracted = this.extractPossibleJson(input);
+    if (extracted.startsWith('{') || extracted.startsWith('[')) {
+      return 'json';
     }
 
     return 'unknown';
@@ -252,5 +265,202 @@ export class BeautifierService {
     }
 
     return formatted;
+  }
+
+  /**
+   * Locates the outermost JSON block (starting with { or [ and ending with } or ])
+   */
+  private extractPossibleJson(input: string): string {
+    const trimmed = input.trim();
+    const firstBrace = trimmed.indexOf('{');
+    const firstBracket = trimmed.indexOf('[');
+    
+    let startIdx = -1;
+    let endChar = '';
+    
+    if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+      startIdx = firstBrace;
+      endChar = '}';
+    } else if (firstBracket !== -1) {
+      startIdx = firstBracket;
+      endChar = ']';
+    }
+    
+    if (startIdx === -1) {
+      return trimmed;
+    }
+    
+    const lastIdx = trimmed.lastIndexOf(endChar);
+    if (lastIdx !== -1 && lastIdx > startIdx) {
+      return trimmed.substring(startIdx, lastIdx + 1);
+    }
+    
+    return trimmed;
+  }
+
+  /**
+   * Repairs dirty or approximate JSON (e.g. trailing commas, single quotes, unquoted keys, python constants)
+   */
+  public repairJson(input: string): string {
+    // 1. Normalize curly quotes to standard quotes
+    let clean = input
+      .replace(/[\u201C\u201D\u201E\u201F\u2033\u2036]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032\u2035]/g, "'");
+
+    // 2. Remove comments (single line and multi-line)
+    let temp = '';
+    let inComment = false;
+    let commentType: 'single' | 'multi' | null = null;
+    
+    let inStr = false;
+    let qChar = '';
+    let escaped = false;
+    let i = 0;
+    
+    while (i < clean.length) {
+      const char = clean[i];
+      const nextChar = clean[i + 1] || '';
+      
+      if (inComment) {
+        if (commentType === 'single' && (char === '\n' || char === '\r')) {
+          inComment = false;
+          commentType = null;
+          temp += char;
+        } else if (commentType === 'multi' && char === '*' && nextChar === '/') {
+          inComment = false;
+          commentType = null;
+          i++; // skip '/'
+        }
+        i++;
+        continue;
+      }
+      
+      if (inStr) {
+        if (escaped) {
+          temp += char;
+          escaped = false;
+        } else if (char === '\\') {
+          temp += char;
+          escaped = true;
+        } else if (char === qChar) {
+          inStr = false;
+          temp += '"'; // always convert ending quote to standard double quote
+        } else if (char === '"' && qChar !== '"') {
+          temp += '\\"';
+        } else {
+          temp += char;
+        }
+        i++;
+        continue;
+      }
+      
+      if (char === '/' && nextChar === '/') {
+        inComment = true;
+        commentType = 'single';
+        i += 2;
+        continue;
+      }
+      if (char === '/' && nextChar === '*') {
+        inComment = true;
+        commentType = 'multi';
+        i += 2;
+        continue;
+      }
+      
+      if (char === '"' || char === "'" || char === '`') {
+        inStr = true;
+        qChar = char;
+        temp += '"';
+        i++;
+        continue;
+      }
+      
+      temp += char;
+      i++;
+    }
+
+    // 3. Second pass: repair tokens (unquoted keys, python/js constants, trailing commas)
+    let result = '';
+    i = 0;
+    inStr = false;
+    escaped = false;
+    
+    while (i < temp.length) {
+      const char = temp[i];
+      
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === '\\') {
+          escaped = true;
+        } else if (char === '"') {
+          inStr = false;
+        }
+        result += char;
+        i++;
+        continue;
+      }
+      
+      if (char === '"') {
+        inStr = true;
+        result += char;
+        i++;
+        continue;
+      }
+      
+      const isWordChar = (c: string) => /[a-zA-Z0-9_\-$]/.test(c);
+      
+      if (isWordChar(char)) {
+        let word = '';
+        let j = i;
+        while (j < temp.length && isWordChar(temp[j])) {
+          word += temp[j];
+          j++;
+        }
+        
+        let nextIdx = j;
+        while (nextIdx < temp.length && /\s/.test(temp[nextIdx])) {
+          nextIdx++;
+        }
+        const isKey = temp[nextIdx] === ':';
+        
+        if (isKey) {
+          result += `"${word}"`;
+        } else {
+          if (word === 'True') {
+            result += 'true';
+          } else if (word === 'False') {
+            result += 'false';
+          } else if (word === 'None') {
+            result += 'null';
+          } else if (word === 'undefined') {
+            result += 'null';
+          } else {
+            result += word;
+          }
+        }
+        i = j;
+        continue;
+      }
+      
+      // Handle trailing commas
+      if (char === ',') {
+        let nextIdx = i + 1;
+        while (nextIdx < temp.length && /\s/.test(temp[nextIdx])) {
+          nextIdx++;
+        }
+        const nextChar = temp[nextIdx];
+        if (nextChar === '}' || nextChar === ']') {
+          result += nextChar;
+          i = nextIdx + 1;
+          continue;
+        }
+      }
+      
+      result += char;
+      i++;
+    }
+    
+    return result;
   }
 }
