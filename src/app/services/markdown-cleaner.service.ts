@@ -19,6 +19,22 @@ export class MarkdownCleanerService {
     /^Ran\s+.+\s+·\s+Exited with code\s+\d+$/i,
   ];
 
+  /**
+   * GitHub Copilot trace markers. Strong ones enable GHCP mode for the whole
+   * input; weak ones are too generic and only apply once GHCP mode is on.
+   */
+  private readonly ghcpStrongPatterns: readonly RegExp[] = [
+    /^Completed with input:/,
+    /^Tool execution failed\b/,
+    /^<shellId:[^>]*>$/,
+    /^Search for\s+`/,
+    /^Find files matching\b/,
+    /^Ran terminal command:/,
+    /^Read\s*,\s*lines?\s+\d+\s+to\s+\d+$/,
+  ];
+
+  private readonly ghcpWeakPatterns: readonly RegExp[] = [/^(?:Edit|Read)$/];
+
   private readonly fileActionPattern =
     /^(?:Analyzed|Viewed|Read|Edited|Created|Wrote|Updated|Deleted|Removed)\s+(\S+)(.*)$/;
 
@@ -44,43 +60,33 @@ export class MarkdownCleanerService {
     const normalized = input.replace(/\r\n?/g, '\n');
     const lines = normalized.split('\n');
 
+    const ghcpMode = lines.some((line) =>
+      this.ghcpStrongPatterns.some((pattern) => pattern.test(line.trim()))
+    );
+    const removedFlags = this.flagTraceLines(lines, ghcpMode);
+    if (ghcpMode) {
+      this.keepOnlyFinalAnswer(lines, removedFlags);
+    }
+
     const keptLines: string[] = [];
     const removedLines: string[] = [];
-
-    let inFencedCodeBlock = false;
-    let fenceChar = '';
     let lastLineWasRemoved = false;
 
-    for (const line of lines) {
+    lines.forEach((line, index) => {
       const trimmed = line.trim();
 
-      // Track fenced code blocks (``` or ~~~) so we never strip inside code snippets
-      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
-      if (fenceMatch) {
-        const currentChar = fenceMatch[1][0];
-        if (!inFencedCodeBlock) {
-          inFencedCodeBlock = true;
-          fenceChar = currentChar;
-        } else if (currentChar === fenceChar) {
-          inFencedCodeBlock = false;
-          fenceChar = '';
+      if (removedFlags[index]) {
+        if (trimmed !== '') {
+          removedLines.push(trimmed);
         }
-        keptLines.push(line);
-        lastLineWasRemoved = false;
-        continue;
-      }
-
-      if (!inFencedCodeBlock && trimmed !== '' && this.isAgentTraceLine(trimmed)) {
-        removedLines.push(trimmed);
         lastLineWasRemoved = true;
-        continue;
+        return;
       }
 
-      // Skip blank lines immediately following removed traces if we haven't kept any content yet,
-      // or avoid stacking multiple consecutive blank lines around removed blocks.
+      // Avoid stacking blank lines around removed blocks or at the start of the output.
       if (trimmed === '' && lastLineWasRemoved) {
         if (keptLines.length === 0 || keptLines[keptLines.length - 1].trim() === '') {
-          continue;
+          return;
         }
       }
 
@@ -88,7 +94,7 @@ export class MarkdownCleanerService {
       if (trimmed !== '') {
         lastLineWasRemoved = false;
       }
-    }
+    });
 
     // Trim leading and trailing blank lines left over after trace removal
     while (keptLines.length > 0 && keptLines[0].trim() === '') {
@@ -103,6 +109,112 @@ export class MarkdownCleanerService {
       removedCount: removedLines.length,
       removedLines,
     };
+  }
+
+  /**
+   * Flags every line that belongs to a trace. Multi-line GitHub Copilot blocks
+   * (JSON "Completed with input" payloads and PowerShell here-strings) are
+   * consumed as a whole. Fenced code blocks are never flagged.
+   */
+  private flagTraceLines(lines: string[], ghcpMode: boolean): boolean[] {
+    const flags: boolean[] = new Array(lines.length).fill(false);
+
+    let inFencedCodeBlock = false;
+    let fenceChar = '';
+    let jsonDepth = 0;
+    let inHereString = false;
+
+    lines.forEach((line, index) => {
+      const trimmed = line.trim();
+
+      if (jsonDepth > 0) {
+        flags[index] = true;
+        jsonDepth += this.braceBalance(trimmed);
+        return;
+      }
+
+      if (inHereString) {
+        flags[index] = true;
+        if (/^['"]@/.test(trimmed)) {
+          inHereString = false;
+        }
+        return;
+      }
+
+      // Track fenced code blocks (``` or ~~~) so we never strip inside code snippets
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const currentChar = fenceMatch[1][0];
+        if (!inFencedCodeBlock) {
+          inFencedCodeBlock = true;
+          fenceChar = currentChar;
+        } else if (currentChar === fenceChar) {
+          inFencedCodeBlock = false;
+          fenceChar = '';
+        }
+        return;
+      }
+
+      if (inFencedCodeBlock || trimmed === '') {
+        return;
+      }
+
+      if (ghcpMode && this.isGhcpTraceLine(trimmed)) {
+        flags[index] = true;
+        if (/^Completed with input:/.test(trimmed)) {
+          jsonDepth = Math.max(0, this.braceBalance(trimmed.replace(/^Completed with input:/, '')));
+        } else if (/@['"]$/.test(trimmed)) {
+          inHereString = true;
+        }
+        return;
+      }
+
+      if (this.isAgentTraceLine(trimmed)) {
+        flags[index] = true;
+      }
+    });
+
+    return flags;
+  }
+
+  /**
+   * GitHub Copilot interleaves traces with short reasoning sentences. Only the
+   * last block of non-trace text (the final answer) is kept; the rest is flagged.
+   */
+  private keepOnlyFinalAnswer(lines: string[], flags: boolean[]): void {
+    let end = lines.length - 1;
+    while (end >= 0 && (flags[end] || lines[end].trim() === '')) {
+      end--;
+    }
+    if (end < 0) {
+      return;
+    }
+
+    let start = end;
+    while (start > 0 && !flags[start - 1]) {
+      start--;
+    }
+
+    for (let index = 0; index < start; index++) {
+      flags[index] = true;
+    }
+  }
+
+  private isGhcpTraceLine(trimmedLine: string): boolean {
+    return (
+      this.ghcpStrongPatterns.some((pattern) => pattern.test(trimmedLine)) ||
+      this.ghcpWeakPatterns.some((pattern) => pattern.test(trimmedLine))
+    );
+  }
+
+  private braceBalance(text: string): number {
+    const withoutStrings = text.replace(/"(?:\\.|[^"\\])*"/g, '""');
+    let balance = 0;
+    for (const char of withoutStrings) {
+      if (char === '{') balance++;
+      else if (char === '}') balance--;
+    }
+    return balance;
   }
 
   /**
